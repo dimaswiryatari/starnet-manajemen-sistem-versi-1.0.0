@@ -44,6 +44,12 @@ import {
 } from '../utils/networkMapHelpers';
 import type { NetworkMapNodeType } from '../types';
 
+const MAPTILER_API_KEY =
+  (import.meta.env.VITE_MAPTILER_API_KEY as string | undefined)?.trim() || '';
+
+type FreeSatelliteSource = 'maptiler' | 'esri';
+const SATELLITE_SOURCE_STORAGE_KEY = 'starnet_free_satellite_source';
+
 function escapeHtmlAttr(text: string): string {
   return String(text || '')
     .replace(/&/g, '&amp;')
@@ -169,6 +175,17 @@ interface ArcGisCandidate {
   };
 }
 
+interface MapTilerFeature {
+  id?: string;
+  text?: string;
+  place_name?: string;
+  center?: [number, number];
+  bbox?: [number, number, number, number];
+  properties?: {
+    country_code?: string;
+  };
+}
+
 interface SearchPlaceCandidate {
   id: string;
   primary: string;
@@ -270,17 +287,59 @@ function FreePlaceSearchControl({
         const nominatimUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=id&limit=5&q=${encodeURIComponent(
           trimmed
         )}`;
+        const maptilerUrl = MAPTILER_API_KEY
+          ? `https://api.maptiler.com/geocoding/${encodeURIComponent(trimmed)}.json?key=${encodeURIComponent(
+              MAPTILER_API_KEY
+            )}&country=id&limit=5`
+          : null;
 
-        const [photonRes, arcgisRes, nominatimRes] = await Promise.allSettled([
+        const [photonRes, arcgisRes, nominatimRes, maptilerRes] = await Promise.allSettled([
           fetch(photonUrl, { signal: controller.signal, headers: { Accept: 'application/json' } }),
           fetch(arcgisUrl, { signal: controller.signal, headers: { Accept: 'application/json' } }),
           fetch(nominatimUrl, { signal: controller.signal, headers: { Accept: 'application/json' } }),
+          maptilerUrl
+            ? fetch(maptilerUrl, { signal: controller.signal, headers: { Accept: 'application/json' } })
+            : Promise.reject(new Error('disabled')),
         ]);
 
         if (controller.signal.aborted) return;
 
         const merged: SearchPlaceCandidate[] = [];
         let anyOk = false;
+
+        if (maptilerRes.status === 'fulfilled' && maptilerRes.value.ok) {
+          anyOk = true;
+          const mtJson = (await maptilerRes.value.json()) as { features?: MapTilerFeature[] };
+          const features = Array.isArray(mtJson?.features) ? mtJson.features : [];
+          features.forEach((feat, idx) => {
+            const center = feat.center;
+            if (!center || center.length < 2) return;
+            const lng = Number(center[0]);
+            const lat = Number(center[1]);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+            let viewport: MapBoundsLiteral | null = null;
+            if (Array.isArray(feat.bbox) && feat.bbox.length === 4) {
+              const [west, south, east, north] = feat.bbox.map(Number);
+              if ([west, south, east, north].every((v) => Number.isFinite(v))) {
+                viewport = { north, south, east, west };
+              }
+            }
+
+            const primary =
+              feat.text?.trim() || feat.place_name?.split(',')[0]?.trim() || 'Lokasi Terpilih';
+            merged.push({
+              id: `mt-${feat.id || idx}-${lat.toFixed(5)}-${lng.toFixed(5)}`,
+              primary,
+              secondary: feat.place_name || `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+              lat,
+              lng,
+              viewport,
+              sourceLabel: 'MapTiler',
+              isIndonesia: feat.properties?.country_code?.toUpperCase() !== 'XX',
+            });
+          });
+        }
 
         if (photonRes.status === 'fulfilled' && photonRes.value.ok) {
           anyOk = true;
@@ -652,6 +711,28 @@ export function FreeNetworkMapPanel({
 }: MapCanvasPanelProps) {
   const [cableSnapGroup, setCableSnapGroup] = useState<NodeLocationGroup | null>(null);
   const [showFiltersPopover, setShowFiltersPopover] = useState(false);
+  const [satelliteSource, setSatelliteSource] = useState<FreeSatelliteSource>(() => {
+    if (!MAPTILER_API_KEY) return 'esri';
+    try {
+      const saved = window.localStorage.getItem(SATELLITE_SOURCE_STORAGE_KEY);
+      if (saved === 'esri' || saved === 'maptiler') return saved;
+    } catch {
+      // ignore storage access issues
+    }
+    return 'maptiler';
+  });
+
+  function handleChangeSatelliteSource(next: FreeSatelliteSource) {
+    setSatelliteSource(next);
+    try {
+      window.localStorage.setItem(SATELLITE_SOURCE_STORAGE_KEY, next);
+    } catch {
+      // ignore storage access issues
+    }
+  }
+
+  const effectiveSatelliteSource: FreeSatelliteSource =
+    MAPTILER_API_KEY && satelliteSource === 'maptiler' ? 'maptiler' : 'esri';
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -808,7 +889,7 @@ export function FreeNetworkMapPanel({
     container.style.cursor = pickMode || drawCableMode ? 'crosshair' : '';
   }, [pickMode, drawCableMode]);
 
-  // Sync base tile layer with mapTypeId
+  // Sync base tile layer with mapTypeId & satelliteSource
   useEffect(() => {
     const group = baseLayerGroupRef.current;
     if (!group) return;
@@ -819,12 +900,21 @@ export function FreeNetworkMapPanel({
         maxZoom: 19,
         attribution: '&copy; OpenStreetMap contributors',
       }).addTo(group);
-    } else if (mapTypeId === 'satellite') {
+      return;
+    }
+
+    if (effectiveSatelliteSource === 'maptiler' && MAPTILER_API_KEY) {
       L.tileLayer(
-        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        `https://api.maptiler.com/tiles/satellite-v2/{z}/{x}/{y}.jpg?key=${encodeURIComponent(
+          MAPTILER_API_KEY
+        )}`,
         {
-          maxZoom: 19,
-          attribution: 'Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics',
+          tileSize: 512,
+          zoomOffset: -1,
+          minZoom: 0,
+          maxZoom: 20,
+          crossOrigin: true,
+          attribution: '&copy; MapTiler &copy; OpenStreetMap contributors',
         }
       ).addTo(group);
     } else {
@@ -832,19 +922,23 @@ export function FreeNetworkMapPanel({
         'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
         {
           maxZoom: 19,
-          attribution: 'Tiles &copy; Esri',
+          attribution: 'Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics',
         }
       ).addTo(group);
+    }
+
+    if (mapTypeId === 'hybrid') {
       L.tileLayer(
         'https://{s}.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}{r}.png',
         {
           subdomains: 'abcd',
-          maxZoom: 19,
+          maxNativeZoom: 19,
+          maxZoom: 20,
           attribution: '&copy; CARTO &copy; OpenStreetMap contributors',
         }
       ).addTo(group);
     }
-  }, [mapTypeId]);
+  }, [mapTypeId, effectiveSatelliteSource]);
 
   // Auto-fit on initial load and on explicit fitNonce trigger
   useEffect(() => {
@@ -1646,7 +1740,9 @@ export function FreeNetworkMapPanel({
 
             <div className="ml-auto flex items-center gap-1.5">
               <span className="hidden md:inline-flex items-center h-6 px-2 rounded-md bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/60 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
-                Peta Gratis (OSM)
+                {mapTypeId !== 'roadmap' && effectiveSatelliteSource === 'maptiler'
+                  ? 'Peta Gratis (MapTiler)'
+                  : 'Peta Gratis (OSM)'}
               </span>
 
               <button
@@ -1745,6 +1841,20 @@ export function FreeNetworkMapPanel({
                   <option value="hybrid">Satelit + Label</option>
                   <option value="satellite">Satelit</option>
                 </select>
+
+                {MAPTILER_API_KEY && mapTypeId !== 'roadmap' && (
+                  <select
+                    value={effectiveSatelliteSource}
+                    onChange={(e) =>
+                      handleChangeSatelliteSource(e.target.value as FreeSatelliteSource)
+                    }
+                    aria-label="Sumber citra satelit"
+                    className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  >
+                    <option value="maptiler">Satelit: MapTiler</option>
+                    <option value="esri">Satelit: Esri</option>
+                  </select>
+                )}
 
                 <button
                   type="button"
