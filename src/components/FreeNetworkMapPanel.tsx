@@ -129,6 +129,100 @@ interface NominatimItem {
   boundingbox?: [string, string, string, string];
 }
 
+interface PhotonFeature {
+  geometry?: {
+    coordinates?: [number, number];
+  };
+  properties?: {
+    osm_id?: number;
+    name?: string;
+    street?: string;
+    housenumber?: string;
+    district?: string;
+    locality?: string;
+    city?: string;
+    county?: string;
+    state?: string;
+    country?: string;
+    countrycode?: string;
+    extent?: [number, number, number, number];
+  };
+}
+
+interface ArcGisCandidate {
+  address?: string;
+  score?: number;
+  location?: {
+    x?: number;
+    y?: number;
+  };
+  attributes?: {
+    Place_addr?: string;
+    City?: string;
+    Region?: string;
+  };
+  extent?: {
+    xmin?: number;
+    ymin?: number;
+    xmax?: number;
+    ymax?: number;
+  };
+}
+
+interface SearchPlaceCandidate {
+  id: string;
+  primary: string;
+  secondary: string;
+  lat: number;
+  lng: number;
+  viewport: MapBoundsLiteral | null;
+  sourceLabel: string;
+  isIndonesia: boolean;
+}
+
+function parseDirectLocationInput(raw: string): { lat: number; lng: number; label: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const patterns: Array<{ regex: RegExp; label: string }> = [
+    {
+      regex: /^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/,
+      label: 'Koordinat Manual',
+    },
+    {
+      regex: /!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/,
+      label: 'Koordinat dari Link Google Maps',
+    },
+    {
+      regex: /@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/,
+      label: 'Koordinat dari Link Google Maps',
+    },
+    {
+      regex: /[?&](?:q|query|ll)=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/i,
+      label: 'Koordinat dari Link Maps',
+    },
+  ];
+
+  for (const { regex, label } of patterns) {
+    const match = trimmed.match(regex);
+    if (!match) continue;
+    const lat = Number(match[1]);
+    const lng = Number(match[2]);
+    if (
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      lat >= -90 &&
+      lat <= 90 &&
+      lng >= -180 &&
+      lng <= 180
+    ) {
+      return { lat, lng, label };
+    }
+  }
+
+  return null;
+}
+
 function FreePlaceSearchControl({
   onPlaceChosen,
   compact = false,
@@ -139,9 +233,11 @@ function FreePlaceSearchControl({
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [results, setResults] = useState<NominatimItem[]>([]);
+  const [results, setResults] = useState<SearchPlaceCandidate[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const directCoord = useMemo(() => parseDirectLocationInput(query), [query]);
 
   useEffect(() => {
     function handleOutside(e: MouseEvent) {
@@ -155,15 +251,7 @@ function FreePlaceSearchControl({
 
   useEffect(() => {
     const trimmed = query.trim();
-    if (trimmed.length < 3) {
-      setResults([]);
-      setSearchError(null);
-      setLoading(false);
-      return;
-    }
-
-    const coordMatch = trimmed.match(/^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/);
-    if (coordMatch) {
+    if (trimmed.length < 3 || directCoord) {
       setResults([]);
       setSearchError(null);
       setLoading(false);
@@ -175,22 +263,181 @@ function FreePlaceSearchControl({
       setLoading(true);
       setSearchError(null);
       try {
-        const res = await fetch(
-          `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=id&limit=5&q=${encodeURIComponent(
-            trimmed
-          )}`,
-          {
-            signal: controller.signal,
-            headers: {
-              Accept: 'application/json',
-            },
-          }
-        );
-        if (!res.ok) {
-          throw new Error('Pencarian lokasi gagal.');
+        const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=6`;
+        const arcgisUrl = `https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=${encodeURIComponent(
+          trimmed
+        )}&countryCode=IDN&outFields=Place_addr,City,Region&maxLocations=5&f=json`;
+        const nominatimUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=id&limit=5&q=${encodeURIComponent(
+          trimmed
+        )}`;
+
+        const [photonRes, arcgisRes, nominatimRes] = await Promise.allSettled([
+          fetch(photonUrl, { signal: controller.signal, headers: { Accept: 'application/json' } }),
+          fetch(arcgisUrl, { signal: controller.signal, headers: { Accept: 'application/json' } }),
+          fetch(nominatimUrl, { signal: controller.signal, headers: { Accept: 'application/json' } }),
+        ]);
+
+        if (controller.signal.aborted) return;
+
+        const merged: SearchPlaceCandidate[] = [];
+        let anyOk = false;
+
+        if (photonRes.status === 'fulfilled' && photonRes.value.ok) {
+          anyOk = true;
+          const photonJson = (await photonRes.value.json()) as { features?: PhotonFeature[] };
+          const features = Array.isArray(photonJson?.features) ? photonJson.features : [];
+          features.forEach((feat, idx) => {
+            const coords = feat.geometry?.coordinates;
+            const props = feat.properties || {};
+            if (!coords || coords.length < 2) return;
+            const lng = Number(coords[0]);
+            const lat = Number(coords[1]);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+            const streetLine = [props.street, props.housenumber].filter(Boolean).join(' ').trim();
+            const primary =
+              props.name?.trim() ||
+              streetLine ||
+              props.district ||
+              props.locality ||
+              props.city ||
+              'Lokasi';
+            const areaParts = [
+              streetLine && streetLine !== primary ? streetLine : '',
+              props.district,
+              props.locality,
+              props.city || props.county,
+              props.state,
+              props.country,
+            ].filter((part, i, arr) => Boolean(part) && part !== primary && arr.indexOf(part) === i);
+
+            let viewport: MapBoundsLiteral | null = null;
+            if (Array.isArray(props.extent) && props.extent.length === 4) {
+              const [lon1, lat1, lon2, lat2] = props.extent.map(Number);
+              if ([lon1, lat1, lon2, lat2].every((v) => Number.isFinite(v))) {
+                viewport = {
+                  south: Math.min(lat1, lat2),
+                  north: Math.max(lat1, lat2),
+                  west: Math.min(lon1, lon2),
+                  east: Math.max(lon1, lon2),
+                };
+              }
+            }
+
+            merged.push({
+              id: `photon-${props.osm_id ?? idx}-${lat.toFixed(5)}-${lng.toFixed(5)}`,
+              primary,
+              secondary: areaParts.join(', ') || `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
+              lat,
+              lng,
+              viewport,
+              sourceLabel: 'OSM',
+              isIndonesia: props.countrycode?.toUpperCase() === 'ID',
+            });
+          });
         }
-        const data = (await res.json()) as NominatimItem[];
-        setResults(Array.isArray(data) ? data : []);
+
+        if (nominatimRes.status === 'fulfilled' && nominatimRes.value.ok) {
+          anyOk = true;
+          const nomItems = (await nominatimRes.value.json()) as NominatimItem[];
+          if (Array.isArray(nomItems)) {
+            nomItems.forEach((item) => {
+              const lat = Number(item.lat);
+              const lng = Number(item.lon);
+              if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+              let viewport: MapBoundsLiteral | null = null;
+              if (item.boundingbox && item.boundingbox.length === 4) {
+                const south = Number(item.boundingbox[0]);
+                const north = Number(item.boundingbox[1]);
+                const west = Number(item.boundingbox[2]);
+                const east = Number(item.boundingbox[3]);
+                if ([south, north, west, east].every((v) => Number.isFinite(v))) {
+                  viewport = { north, south, east, west };
+                }
+              }
+
+              const primary =
+                item.name?.trim() || item.display_name.split(',')[0]?.trim() || 'Lokasi Terpilih';
+              merged.push({
+                id: `nom-${item.place_id}`,
+                primary,
+                secondary: item.display_name,
+                lat,
+                lng,
+                viewport,
+                sourceLabel: 'OSM',
+                isIndonesia: true,
+              });
+            });
+          }
+        }
+
+        if (arcgisRes.status === 'fulfilled' && arcgisRes.value.ok) {
+          anyOk = true;
+          const arcJson = (await arcgisRes.value.json()) as { candidates?: ArcGisCandidate[] };
+          const candidates = Array.isArray(arcJson?.candidates) ? arcJson.candidates : [];
+          candidates.forEach((cand, idx) => {
+            const lat = Number(cand.location?.y);
+            const lng = Number(cand.location?.x);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng) || !cand.address) return;
+
+            let viewport: MapBoundsLiteral | null = null;
+            if (cand.extent) {
+              const south = Number(cand.extent.ymin);
+              const north = Number(cand.extent.ymax);
+              const west = Number(cand.extent.xmin);
+              const east = Number(cand.extent.xmax);
+              if ([south, north, west, east].every((v) => Number.isFinite(v))) {
+                viewport = { north, south, east, west };
+              }
+            }
+
+            const primary = cand.address.split(',')[0]?.trim() || cand.address;
+            const extraPlace = [
+              cand.attributes?.Place_addr,
+              cand.attributes?.City,
+              cand.attributes?.Region,
+            ]
+              .filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i)
+              .join(', ');
+
+            merged.push({
+              id: `arcgis-${idx}-${lat.toFixed(5)}-${lng.toFixed(5)}`,
+              primary,
+              secondary: extraPlace || cand.address,
+              lat,
+              lng,
+              viewport,
+              sourceLabel: 'ArcGIS',
+              isIndonesia: true,
+            });
+          });
+        }
+
+        if (!anyOk) {
+          throw new Error('Pencarian lokasi gagal terhubung ke layanan peta.');
+        }
+
+        // Prioritize Indonesian results, then deduplicate nearby identical names
+        merged.sort((a, b) => Number(b.isIndonesia) - Number(a.isIndonesia));
+
+        const deduped: SearchPlaceCandidate[] = [];
+        for (const item of merged) {
+          const normName = item.primary.toLowerCase().trim();
+          const duplicate = deduped.some(
+            (existing) =>
+              existing.primary.toLowerCase().trim() === normName &&
+              Math.abs(existing.lat - item.lat) < 0.002 &&
+              Math.abs(existing.lng - item.lng) < 0.002
+          );
+          if (!duplicate) {
+            deduped.push(item);
+          }
+          if (deduped.length >= 8) break;
+        }
+
+        setResults(deduped);
       } catch (err) {
         if (controller.signal.aborted) return;
         setSearchError(err instanceof Error ? err.message : 'Gagal mencari lokasi.');
@@ -205,55 +452,32 @@ function FreePlaceSearchControl({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, directCoord]);
 
   function handleCoordinateSubmit() {
-    const trimmed = query.trim();
-    const coordMatch = trimmed.match(/^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/);
-    if (!coordMatch) return false;
-    const lat = Number(coordMatch[1]);
-    const lng = Number(coordMatch[2]);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-      return false;
-    }
+    if (!directCoord) return false;
     setOpen(false);
     onPlaceChosen(
       {
-        name: `${lat.toFixed(6)}, ${lng.toFixed(6)}`,
-        address: 'Koordinat Manual',
-        location: { lat, lng },
+        name: `${directCoord.lat.toFixed(6)}, ${directCoord.lng.toFixed(6)}`,
+        address: directCoord.label,
+        location: { lat: directCoord.lat, lng: directCoord.lng },
       },
       null
     );
     return true;
   }
 
-  function handlePickItem(item: NominatimItem) {
-    const lat = Number(item.lat);
-    const lng = Number(item.lon);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
-
-    let viewport: MapBoundsLiteral | null = null;
-    if (item.boundingbox && item.boundingbox.length === 4) {
-      const south = Number(item.boundingbox[0]);
-      const north = Number(item.boundingbox[1]);
-      const west = Number(item.boundingbox[2]);
-      const east = Number(item.boundingbox[3]);
-      if ([south, north, west, east].every((v) => Number.isFinite(v))) {
-        viewport = { north, south, east, west };
-      }
-    }
-
-    const shortName = item.name?.trim() || item.display_name.split(',')[0]?.trim() || 'Lokasi Terpilih';
-    setQuery(shortName);
+  function handlePickItem(item: SearchPlaceCandidate) {
+    setQuery(item.primary);
     setOpen(false);
     onPlaceChosen(
       {
-        name: shortName,
-        address: item.display_name,
-        location: { lat, lng },
+        name: item.primary,
+        address: item.secondary,
+        location: { lat: item.lat, lng: item.lng },
       },
-      viewport
+      item.viewport
     );
   }
 
@@ -283,7 +507,9 @@ function FreePlaceSearchControl({
             setOpen(true);
           }}
           placeholder={
-            compact ? 'Cari alamat, desa, atau lat,lng...' : 'Cari desa, jalan, atau lat,lng...'
+            compact
+              ? 'Cari area, koordinat, atau link Maps...'
+              : 'Cari jalan, perumahan, koordinat, atau link Maps...'
           }
           className={
             compact
@@ -309,7 +535,20 @@ function FreePlaceSearchControl({
 
       {open && query.trim().length >= 3 && (
         <div className="absolute z-40 mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg overflow-hidden">
-          {loading ? (
+          {directCoord ? (
+            <button
+              type="button"
+              onClick={() => handleCoordinateSubmit()}
+              className="w-full text-left px-3 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+            >
+              <p className="text-xs font-medium text-blue-700 dark:text-blue-400">
+                Arahkan ke {directCoord.lat.toFixed(6)}, {directCoord.lng.toFixed(6)}
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                {directCoord.label} · Klik atau tekan Enter
+              </p>
+            </button>
+          ) : loading ? (
             <div className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400">
               Mencari lokasi...
             </div>
@@ -319,29 +558,31 @@ function FreePlaceSearchControl({
             </div>
           ) : results.length === 0 ? (
             <div className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400">
-              Lokasi tidak ditemukan. Anda juga bisa mengetik koordinat seperti `-6.9175, 107.6191` lalu tekan Enter.
+              Lokasi tidak ditemukan. Coba kata kunci lebih singkat (mis. nama jalan/kecamatan), ketik koordinat, atau tempel link Google Maps.
             </div>
           ) : (
             <ul className="divide-y divide-slate-100 dark:divide-slate-800 max-h-64 overflow-y-auto">
-              {results.map((item) => {
-                const primary = item.name?.trim() || item.display_name.split(',')[0]?.trim() || item.display_name;
-                return (
-                  <li key={item.place_id}>
-                    <button
-                      type="button"
-                      onClick={() => handlePickItem(item)}
-                      className="w-full text-left px-3 py-2 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
-                    >
+              {results.map((item) => (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    onClick={() => handlePickItem(item)}
+                    className="w-full text-left px-3 py-2 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
                       <p className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
-                        {primary}
+                        {item.primary}
                       </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                        {item.display_name}
-                      </p>
-                    </button>
-                  </li>
-                );
-              })}
+                      <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500 shrink-0">
+                        {item.sourceLabel}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {item.secondary}
+                    </p>
+                  </button>
+                </li>
+              ))}
             </ul>
           )}
         </div>
@@ -595,9 +836,11 @@ export function FreeNetworkMapPanel({
         }
       ).addTo(group);
       L.tileLayer(
-        'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+        'https://{s}.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}{r}.png',
         {
+          subdomains: 'abcd',
           maxZoom: 19,
+          attribution: '&copy; CARTO &copy; OpenStreetMap contributors',
         }
       ).addTo(group);
     }
