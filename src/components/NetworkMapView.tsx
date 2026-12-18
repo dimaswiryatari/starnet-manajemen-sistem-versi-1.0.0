@@ -50,25 +50,18 @@ import type {
   PppoeCustomer,
 } from '../types';
 import { buildWhatsAppUrl } from '../utils/format';
+import {
+  computeBoundsFromPath,
+  type FocusRequest,
+  type MapBoundsLiteral,
+  type MapLayerType,
+  type SearchedPlacePreview,
+  type SidebarTab,
+} from '../utils/networkMapHelpers';
+import { FreeNetworkMapPanel } from './FreeNetworkMapPanel';
 
 interface NetworkMapViewProps {
   user: AuthUser;
-}
-
-type MapLayerType = 'roadmap' | 'hybrid' | 'satellite';
-type SidebarTab = 'nodes' | 'cables';
-
-interface FocusRequest {
-  center: google.maps.LatLngLiteral;
-  zoom?: number;
-  viewport?: google.maps.LatLngBoundsLiteral | google.maps.LatLngBounds | null;
-  nonce: number;
-}
-
-interface SearchedPlacePreview {
-  name: string;
-  address: string;
-  location: google.maps.LatLngLiteral;
 }
 
 interface NodeFormState {
@@ -777,7 +770,7 @@ function PlaceSearchControl({
   onPlaceChosen,
   compact = false,
 }: {
-  onPlaceChosen: (preview: SearchedPlacePreview, viewport: google.maps.LatLngBounds | null) => void;
+  onPlaceChosen: (preview: SearchedPlacePreview, viewport: MapBoundsLiteral | null) => void;
   compact?: boolean;
 }) {
   const placesLib = useMapsLibrary('places');
@@ -827,7 +820,7 @@ function PlaceSearchControl({
             address: place.formattedAddress || prediction.text.text,
             location: { lat: loc.lat(), lng: loc.lng() },
           },
-          place.viewport ?? null
+          place.viewport ? place.viewport.toJSON() : null
         );
       }
       setQuery(place.displayName || prediction.text.text);
@@ -1417,7 +1410,7 @@ function MapCanvasPanel({
   onTogglePickMode: () => void;
   onStartDrawCable: () => void;
   onOpenAddModal: () => void;
-  onPlaceChosen: (preview: SearchedPlacePreview, viewport: google.maps.LatLngBounds | null) => void;
+  onPlaceChosen: (preview: SearchedPlacePreview, viewport: MapBoundsLiteral | null) => void;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
 }) {
@@ -2055,7 +2048,10 @@ function MapCanvasPanel({
   );
 }
 
-function NetworkMapContent({ user }: NetworkMapViewProps) {
+function NetworkMapContent({
+  user,
+  useFreeMap,
+}: NetworkMapViewProps & { useFreeMap: boolean }) {
   const [branches, setBranches] = useState<Branch[]>([]);
   const [selectedBranchId, setSelectedBranchId] = useState<string>(
     user.role === 'staff' && user.branch_id ? String(user.branch_id) : 'all'
@@ -2410,13 +2406,9 @@ function NetworkMapContent({ user }: NetworkMapViewProps) {
     setDrawCableMode(true);
 
     if (cable.path.length > 0) {
-      const bounds = new google.maps.LatLngBounds();
-      for (const pt of cable.path) {
-        bounds.extend(pt);
-      }
       setFocusRequest({
         center: cable.path[0],
-        viewport: bounds,
+        viewport: computeBoundsFromPath(cable.path),
         nonce: Date.now(),
       });
     }
@@ -2562,13 +2554,9 @@ function NetworkMapContent({ user }: NetworkMapViewProps) {
 
       const mid = getCableMidpoint(savedCable.path);
       if (mid) {
-        const bounds = new google.maps.LatLngBounds();
-        for (const pt of savedCable.path) {
-          bounds.extend(pt);
-        }
         setFocusRequest({
           center: mid,
-          viewport: bounds,
+          viewport: computeBoundsFromPath(savedCable.path),
           nonce: Date.now(),
         });
       }
@@ -2922,13 +2910,16 @@ function NetworkMapContent({ user }: NetworkMapViewProps) {
                 : 'xl:col-span-8 bg-white dark:bg-slate-900 border border-slate-200/85 dark:border-slate-800 rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.03)]'
           }
         >
-          <MapCanvasPanel
-            nodes={nodes}
-            filteredNodes={filteredNodes}
-            cables={cables}
-            filteredCables={filteredCables}
-            nodeById={nodeById}
-            customerByKey={customerByKey}
+          {(() => {
+            const MapComponent = useFreeMap ? FreeNetworkMapPanel : MapCanvasPanel;
+            return (
+              <MapComponent
+                nodes={nodes}
+                filteredNodes={filteredNodes}
+                cables={cables}
+                filteredCables={filteredCables}
+                nodeById={nodeById}
+                customerByKey={customerByKey}
             odpStatsById={odpStatsById}
             selectedNodeId={selectedNodeId}
             onSelectNode={setSelectedNodeId}
@@ -3020,6 +3011,8 @@ function NetworkMapContent({ user }: NetworkMapViewProps) {
               void toggleMapFullscreen();
             }}
           />
+            );
+          })()}
 
           {/* Modal ditempatkan di dalam container fullscreen agar tetap tampil saat mode full screen */}
           {showModal && (
@@ -3947,13 +3940,9 @@ function NetworkMapContent({ user }: NetworkMapViewProps) {
                       setSelectedCableId(cable.id);
                       const mid = getCableMidpoint(cable.path);
                       if (mid) {
-                        const bounds = new google.maps.LatLngBounds();
-                        for (const pt of cable.path) {
-                          bounds.extend(pt);
-                        }
                         setFocusRequest({
                           center: mid,
-                          viewport: bounds,
+                          viewport: computeBoundsFromPath(cable.path),
                           nonce: Date.now(),
                         });
                       }
@@ -4041,28 +4030,7 @@ function NetworkMapContent({ user }: NetworkMapViewProps) {
 
 export function NetworkMapView({ user }: NetworkMapViewProps) {
   if (!MAPS_API_KEY) {
-    return (
-      <div className="space-y-6">
-        <div>
-          <h2 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Peta Jaringan &amp; Topologi
-          </h2>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            Pemetaan lokasi cabang, OLT, ODP bertingkat (1:2–1:16), dan pelanggan PPPoE.
-          </p>
-        </div>
-
-        <div className="bg-white dark:bg-slate-900 border border-slate-200/85 dark:border-slate-800 rounded-xl p-8 text-center max-w-xl">
-          <MapPin className="w-8 h-8 text-amber-600 dark:text-amber-400 mx-auto mb-3" />
-          <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            Kunci API Google Maps belum tersedia
-          </h3>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1.5">
-            Atur environment variable <span className="font-mono">VITE_GOOGLE_MAPS_API_KEY</span> pada pengaturan aplikasi agar peta interaktif dapat ditampilkan.
-          </p>
-        </div>
-      </div>
-    );
+    return <NetworkMapContent user={user} useFreeMap={true} />;
   }
 
   return (
@@ -4072,7 +4040,7 @@ export function NetworkMapView({ user }: NetworkMapViewProps) {
       language="id"
       region="ID"
     >
-      <NetworkMapContent user={user} />
+      <NetworkMapContent user={user} useFreeMap={false} />
     </APIProvider>
   );
 }
