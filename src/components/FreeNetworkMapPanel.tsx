@@ -34,11 +34,12 @@ import {
   getEffectiveCableColor,
   getNodePinGlyph,
   getPinAppearance,
+  groupMapPresets,
   groupNodesByLocation,
   haversineMeters,
+  type FreeSatelliteSource,
   type MapBoundsLiteral,
   type MapCanvasPanelProps,
-  type MapLayerType,
   type NodeLocationGroup,
   type SearchedPlacePreview,
 } from '../utils/networkMapHelpers';
@@ -46,9 +47,6 @@ import type { NetworkMapNodeType } from '../types';
 
 const MAPTILER_API_KEY =
   (import.meta.env.VITE_MAPTILER_API_KEY as string | undefined)?.trim() || '';
-
-type FreeSatelliteSource = 'maptiler' | 'esri';
-const SATELLITE_SOURCE_STORAGE_KEY = 'starnet_free_satellite_source';
 
 function escapeHtmlAttr(text: string): string {
   return String(text || '')
@@ -663,6 +661,11 @@ export function FreeNetworkMapPanel({
   selectedCableId,
   onSelectCable,
   mapTypeId,
+  freeSatelliteSource,
+  mapPresets,
+  mapPresetId,
+  onChangeMapPresetId,
+  isDefaultMapPreset,
   showLinks,
   showCables,
   pickMode,
@@ -693,7 +696,6 @@ export function FreeNetworkMapPanel({
   onChangeBranchId,
   typeFilter,
   onChangeTypeFilter,
-  onChangeMapTypeId,
   onToggleCables,
   onToggleLinks,
   onFitMap,
@@ -711,28 +713,11 @@ export function FreeNetworkMapPanel({
 }: MapCanvasPanelProps) {
   const [cableSnapGroup, setCableSnapGroup] = useState<NodeLocationGroup | null>(null);
   const [showFiltersPopover, setShowFiltersPopover] = useState(false);
-  const [satelliteSource, setSatelliteSource] = useState<FreeSatelliteSource>(() => {
-    if (!MAPTILER_API_KEY) return 'esri';
-    try {
-      const saved = window.localStorage.getItem(SATELLITE_SOURCE_STORAGE_KEY);
-      if (saved === 'esri' || saved === 'maptiler') return saved;
-    } catch {
-      // ignore storage access issues
-    }
-    return 'maptiler';
-  });
 
-  function handleChangeSatelliteSource(next: FreeSatelliteSource) {
-    setSatelliteSource(next);
-    try {
-      window.localStorage.setItem(SATELLITE_SOURCE_STORAGE_KEY, next);
-    } catch {
-      // ignore storage access issues
-    }
-  }
+  const groupedMapPresets = useMemo(() => groupMapPresets(mapPresets), [mapPresets]);
 
   const effectiveSatelliteSource: FreeSatelliteSource =
-    MAPTILER_API_KEY && satelliteSource === 'maptiler' ? 'maptiler' : 'esri';
+    MAPTILER_API_KEY && freeSatelliteSource === 'maptiler' ? 'maptiler' : 'esri';
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -780,7 +765,7 @@ export function FreeNetworkMapPanel({
     typeFilter !== 'all' ||
     !showCables ||
     !showLinks ||
-    mapTypeId !== 'roadmap';
+    !isDefaultMapPreset;
 
   const locationGroups = useMemo(
     () => groupNodesByLocation(filteredNodes, 2),
@@ -1740,9 +1725,11 @@ export function FreeNetworkMapPanel({
 
             <div className="ml-auto flex items-center gap-1.5">
               <span className="hidden md:inline-flex items-center h-6 px-2 rounded-md bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/60 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
-                {mapTypeId !== 'roadmap' && effectiveSatelliteSource === 'maptiler'
-                  ? 'Peta Gratis (MapTiler)'
-                  : 'Peta Gratis (OSM)'}
+                {mapTypeId === 'roadmap'
+                  ? 'Peta Gratis (OSM)'
+                  : effectiveSatelliteSource === 'maptiler'
+                    ? 'Peta Gratis (MapTiler)'
+                    : 'Peta Gratis (Esri)'}
               </span>
 
               <button
@@ -1832,29 +1819,21 @@ export function FreeNetworkMapPanel({
                 </select>
 
                 <select
-                  value={mapTypeId}
-                  onChange={(e) => onChangeMapTypeId(e.target.value as MapLayerType)}
+                  value={mapPresetId}
+                  onChange={(e) => onChangeMapPresetId(e.target.value)}
                   aria-label="Tampilan peta"
                   className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600"
                 >
-                  <option value="roadmap">Peta Jalan (OSM)</option>
-                  <option value="hybrid">Satelit + Label</option>
-                  <option value="satellite">Satelit</option>
+                  {groupedMapPresets.map((group) => (
+                    <optgroup key={group.groupLabel} label={group.groupLabel}>
+                      {group.items.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
                 </select>
-
-                {MAPTILER_API_KEY && mapTypeId !== 'roadmap' && (
-                  <select
-                    value={effectiveSatelliteSource}
-                    onChange={(e) =>
-                      handleChangeSatelliteSource(e.target.value as FreeSatelliteSource)
-                    }
-                    aria-label="Sumber citra satelit"
-                    className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  >
-                    <option value="maptiler">Satelit: MapTiler</option>
-                    <option value="esri">Satelit: Esri</option>
-                  </select>
-                )}
 
                 <button
                   type="button"

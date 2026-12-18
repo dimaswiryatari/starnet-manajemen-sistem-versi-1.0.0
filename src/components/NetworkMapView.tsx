@@ -52,9 +52,12 @@ import type {
 import { buildWhatsAppUrl } from '../utils/format';
 import {
   computeBoundsFromPath,
+  getAvailableMapPresets,
+  getDefaultMapPresetId,
+  groupMapPresets,
   type FocusRequest,
   type MapBoundsLiteral,
-  type MapLayerType,
+  type MapCanvasPanelProps,
   type SearchedPlacePreview,
   type SidebarTab,
 } from '../utils/networkMapHelpers';
@@ -93,6 +96,9 @@ interface CableFormState {
 }
 
 const MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined)?.trim() || '';
+const MAPTILER_API_KEY =
+  (import.meta.env.VITE_MAPTILER_API_KEY as string | undefined)?.trim() || '';
+const MAP_PRESET_STORAGE_KEY = 'starnet_map_view_preset';
 const DEFAULT_CENTER: google.maps.LatLngLiteral = { lat: -6.9175, lng: 107.6191 };
 
 const NODE_TYPE_LABELS: Record<NetworkMapNodeType, string> = {
@@ -1310,6 +1316,10 @@ function MapCanvasPanel({
   selectedCableId,
   onSelectCable,
   mapTypeId,
+  mapPresets,
+  mapPresetId,
+  onChangeMapPresetId,
+  isDefaultMapPreset,
   showLinks,
   showCables,
   pickMode,
@@ -1340,7 +1350,6 @@ function MapCanvasPanel({
   onChangeBranchId,
   typeFilter,
   onChangeTypeFilter,
-  onChangeMapTypeId,
   onToggleCables,
   onToggleLinks,
   onFitMap,
@@ -1355,69 +1364,13 @@ function MapCanvasPanel({
   onPlaceChosen,
   isFullscreen,
   onToggleFullscreen,
-}: {
-  nodes: NetworkMapNode[];
-  filteredNodes: NetworkMapNode[];
-  cables: NetworkMapCable[];
-  filteredCables: NetworkMapCable[];
-  nodeById: Record<number, NetworkMapNode>;
-  customerByKey: Record<string, PppoeCustomer>;
-  odpStatsById: Record<number, OdpPortStats>;
-  selectedNodeId: number | null;
-  onSelectNode: (id: number | null) => void;
-  selectedCableId: number | null;
-  onSelectCable: (id: number | null) => void;
-  mapTypeId: MapLayerType;
-  showLinks: boolean;
-  showCables: boolean;
-  pickMode: boolean;
-  onMapClickPick: (lat: number, lng: number) => void;
-  drawCableMode: boolean;
-  draftCablePath: NetworkCableLatLng[];
-  draftCableColor: string;
-  onAddCableVertex: (lat: number, lng: number, snappedNodeId?: number) => void;
-  onRemoveCableVertex: (index: number) => void;
-  onUndoCableVertex: () => void;
-  onClearCableDraft: () => void;
-  onFinishCableDraft: () => void;
-  onCancelCableDraft: () => void;
-  onEditCableInfo: (cable: NetworkMapCable) => void;
-  onEditCableRoute: (cable: NetworkMapCable) => void;
-  onDeleteCable: (cable: NetworkMapCable) => void;
-  focusRequest: FocusRequest | null;
-  fitNonce: number;
-  searchedPreview: SearchedPlacePreview | null;
-  onClearSearchedPreview: () => void;
-  onAddFromSearchedPreview: (preview: SearchedPlacePreview) => void;
-  onAddAtSameLocation: (node: NetworkMapNode) => void;
-  onEditNode: (node: NetworkMapNode) => void;
-  onDeleteNode: (node: NetworkMapNode) => void;
-  userRole: string;
-  branches: Branch[];
-  selectedBranchId: string;
-  onChangeBranchId: (branchId: string) => void;
-  typeFilter: 'all' | NetworkMapNodeType;
-  onChangeTypeFilter: (filter: 'all' | NetworkMapNodeType) => void;
-  onChangeMapTypeId: (type: MapLayerType) => void;
-  onToggleCables: () => void;
-  onToggleLinks: () => void;
-  onFitMap: () => void;
-  hasDataForFit: boolean;
-  onReloadData: () => void;
-  loading: boolean;
-  onLocateUser: () => void;
-  locatingGps: boolean;
-  onTogglePickMode: () => void;
-  onStartDrawCable: () => void;
-  onOpenAddModal: () => void;
-  onPlaceChosen: (preview: SearchedPlacePreview, viewport: MapBoundsLiteral | null) => void;
-  isFullscreen: boolean;
-  onToggleFullscreen: () => void;
-}) {
+}: MapCanvasPanelProps) {
   const apiStatus = useApiLoadingStatus();
   const [searchMarkerRef, searchMarker] = useAdvancedMarkerRef();
   const [cableSnapGroup, setCableSnapGroup] = useState<NodeLocationGroup | null>(null);
   const [showFiltersPopover, setShowFiltersPopover] = useState(false);
+
+  const groupedMapPresets = useMemo(() => groupMapPresets(mapPresets), [mapPresets]);
 
   useEffect(() => {
     if (!drawCableMode) {
@@ -1432,7 +1385,11 @@ function MapCanvasPanel({
   }, [pickMode, drawCableMode]);
 
   const hasCustomFilter =
-    selectedBranchId !== 'all' || typeFilter !== 'all' || !showCables || !showLinks || mapTypeId !== 'roadmap';
+    selectedBranchId !== 'all' ||
+    typeFilter !== 'all' ||
+    !showCables ||
+    !showLinks ||
+    !isDefaultMapPreset;
 
   const hasMapError =
     apiStatus === APILoadingStatus.FAILED || apiStatus === APILoadingStatus.AUTH_FAILURE;
@@ -1599,14 +1556,20 @@ function MapCanvasPanel({
                 </select>
 
                 <select
-                  value={mapTypeId}
-                  onChange={(e) => onChangeMapTypeId(e.target.value as MapLayerType)}
+                  value={mapPresetId}
+                  onChange={(e) => onChangeMapPresetId(e.target.value)}
                   aria-label="Tampilan peta"
                   className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600"
                 >
-                  <option value="roadmap">Peta Jalan</option>
-                  <option value="hybrid">Satelit + Label</option>
-                  <option value="satellite">Satelit</option>
+                  {groupedMapPresets.map((group) => (
+                    <optgroup key={group.groupLabel} label={group.groupLabel}>
+                      {group.items.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
                 </select>
 
                 <button
@@ -2048,10 +2011,7 @@ function MapCanvasPanel({
   );
 }
 
-function NetworkMapContent({
-  user,
-  useFreeMap,
-}: NetworkMapViewProps & { useFreeMap: boolean }) {
+function NetworkMapContent({ user }: NetworkMapViewProps) {
   const [branches, setBranches] = useState<Branch[]>([]);
   const [selectedBranchId, setSelectedBranchId] = useState<string>(
     user.role === 'staff' && user.branch_id ? String(user.branch_id) : 'all'
@@ -2062,11 +2022,53 @@ function NetworkMapContent({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const mapPresets = useMemo(
+    () =>
+      getAvailableMapPresets({
+        hasGoogleMapsKey: Boolean(MAPS_API_KEY),
+        hasMapTilerKey: Boolean(MAPTILER_API_KEY),
+      }),
+    []
+  );
+  const defaultMapPresetId = useMemo(
+    () => getDefaultMapPresetId({ hasGoogleMapsKey: Boolean(MAPS_API_KEY) }),
+    []
+  );
+
   const [typeFilter, setTypeFilter] = useState<'all' | NetworkMapNodeType>('all');
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('nodes');
   const [nodeSearch, setNodeSearch] = useState('');
   const [cableSearch, setCableSearch] = useState('');
-  const [mapTypeId, setMapTypeId] = useState<MapLayerType>('roadmap');
+  const [mapPresetId, setMapPresetId] = useState<string>(() => {
+    try {
+      const saved = window.localStorage.getItem(MAP_PRESET_STORAGE_KEY);
+      if (saved && mapPresets.some((p) => p.id === saved)) {
+        return saved;
+      }
+    } catch {
+      // ignore storage access issues
+    }
+    return defaultMapPresetId;
+  });
+
+  const activeMapPreset = useMemo(
+    () => mapPresets.find((p) => p.id === mapPresetId) || mapPresets[0],
+    [mapPresets, mapPresetId]
+  );
+
+  const handleChangeMapPresetId = useCallback(
+    (nextId: string) => {
+      if (!mapPresets.some((p) => p.id === nextId)) return;
+      setMapPresetId(nextId);
+      try {
+        window.localStorage.setItem(MAP_PRESET_STORAGE_KEY, nextId);
+      } catch {
+        // ignore storage access issues
+      }
+    },
+    [mapPresets]
+  );
+
   const [showLinks, setShowLinks] = useState(true);
   const [showCables, setShowCables] = useState(true);
   const [selectedNodeId, setSelectedNodeId] = useState<number | null>(null);
@@ -2911,107 +2913,123 @@ function NetworkMapContent({
           }
         >
           {(() => {
-            const MapComponent = useFreeMap ? FreeNetworkMapPanel : MapCanvasPanel;
-            return (
-              <MapComponent
-                nodes={nodes}
-                filteredNodes={filteredNodes}
-                cables={cables}
-                filteredCables={filteredCables}
-                nodeById={nodeById}
-                customerByKey={customerByKey}
-            odpStatsById={odpStatsById}
-            selectedNodeId={selectedNodeId}
-            onSelectNode={setSelectedNodeId}
-            selectedCableId={selectedCableId}
-            onSelectCable={setSelectedCableId}
-            mapTypeId={mapTypeId}
-            showLinks={showLinks}
-            showCables={showCables}
-            pickMode={pickMode}
-            onMapClickPick={handleMapClickPick}
-            drawCableMode={drawCableMode}
-            draftCablePath={draftCablePath}
-            draftCableColor={draftCableLineColor}
-            onAddCableVertex={handleAddCableVertex}
-            onRemoveCableVertex={(index) =>
-              setDraftCablePath((prev) => prev.filter((_, i) => i !== index))
+            const useGoogleMap = Boolean(MAPS_API_KEY) && activeMapPreset.provider === 'google';
+            const sharedProps: MapCanvasPanelProps = {
+              nodes,
+              filteredNodes,
+              cables,
+              filteredCables,
+              nodeById,
+              customerByKey,
+              odpStatsById,
+              selectedNodeId,
+              onSelectNode: setSelectedNodeId,
+              selectedCableId,
+              onSelectCable: setSelectedCableId,
+              mapTypeId: activeMapPreset.layer,
+              freeSatelliteSource:
+                activeMapPreset.provider === 'maptiler' ? 'maptiler' : 'esri',
+              mapPresets,
+              mapPresetId: activeMapPreset.id,
+              onChangeMapPresetId: handleChangeMapPresetId,
+              isDefaultMapPreset: activeMapPreset.id === defaultMapPresetId,
+              showLinks,
+              showCables,
+              pickMode,
+              onMapClickPick: handleMapClickPick,
+              drawCableMode,
+              draftCablePath,
+              draftCableColor: draftCableLineColor,
+              onAddCableVertex: handleAddCableVertex,
+              onRemoveCableVertex: (index) =>
+                setDraftCablePath((prev) => prev.filter((_, i) => i !== index)),
+              onUndoCableVertex: () => setDraftCablePath((prev) => prev.slice(0, -1)),
+              onClearCableDraft: () => {
+                setDraftCablePath([]);
+                setDraftFromNodeId('');
+                setDraftToNodeId('');
+              },
+              onFinishCableDraft: handleFinishCableDraft,
+              onCancelCableDraft: () => {
+                setDrawCableMode(false);
+                setDraftCablePath([]);
+                setEditingCable(null);
+              },
+              onEditCableInfo: openEditCableInfo,
+              onEditCableRoute: startEditCableRoute,
+              onDeleteCable: setDeleteCableTarget,
+              focusRequest,
+              fitNonce,
+              searchedPreview,
+              onClearSearchedPreview: () => setSearchedPreview(null),
+              onAddFromSearchedPreview: (preview) =>
+                openAddModal({
+                  lat: preview.location.lat,
+                  lng: preview.location.lng,
+                  address: preview.address,
+                  name: preview.name,
+                }),
+              onAddAtSameLocation: openAddAtSameLocation,
+              onEditNode: openEditModal,
+              onDeleteNode: setDeleteTarget,
+              userRole: user.role,
+              branches,
+              selectedBranchId,
+              onChangeBranchId: (nextBranchId) => {
+                setSelectedBranchId(nextBranchId);
+                setSelectedNodeId(null);
+                setSelectedCableId(null);
+              },
+              typeFilter,
+              onChangeTypeFilter: setTypeFilter,
+              onToggleCables: () => setShowCables((prev) => !prev),
+              onToggleLinks: () => setShowLinks((prev) => !prev),
+              onFitMap: () => setFitNonce((n) => n + 1),
+              hasDataForFit: filteredNodes.length > 0 || filteredCables.length > 0,
+              onReloadData: () => {
+                void loadData();
+              },
+              loading,
+              onLocateUser: () => handleLocateUser(false),
+              locatingGps,
+              onTogglePickMode: () => {
+                setDrawCableMode(false);
+                setResumeEditAfterPick(null);
+                setPickMode((prev) => !prev);
+              },
+              onStartDrawCable: startDrawNewCable,
+              onOpenAddModal: () => openAddModal(),
+              onPlaceChosen: (preview, viewport) => {
+                setSearchedPreview(preview);
+                setSelectedNodeId(null);
+                setSelectedCableId(null);
+                setFocusRequest({
+                  center: preview.location,
+                  zoom: 17,
+                  viewport,
+                  nonce: Date.now(),
+                });
+              },
+              isFullscreen: isMapFullscreen,
+              onToggleFullscreen: () => {
+                void toggleMapFullscreen();
+              },
+            };
+
+            if (useGoogleMap) {
+              return (
+                <APIProvider
+                  apiKey={MAPS_API_KEY}
+                  libraries={['marker', 'places']}
+                  language="id"
+                  region="ID"
+                >
+                  <MapCanvasPanel {...sharedProps} />
+                </APIProvider>
+              );
             }
-            onUndoCableVertex={() => setDraftCablePath((prev) => prev.slice(0, -1))}
-            onClearCableDraft={() => {
-              setDraftCablePath([]);
-              setDraftFromNodeId('');
-              setDraftToNodeId('');
-            }}
-            onFinishCableDraft={handleFinishCableDraft}
-            onCancelCableDraft={() => {
-              setDrawCableMode(false);
-              setDraftCablePath([]);
-              setEditingCable(null);
-            }}
-            onEditCableInfo={openEditCableInfo}
-            onEditCableRoute={startEditCableRoute}
-            onDeleteCable={setDeleteCableTarget}
-            focusRequest={focusRequest}
-            fitNonce={fitNonce}
-            searchedPreview={searchedPreview}
-            onClearSearchedPreview={() => setSearchedPreview(null)}
-            onAddFromSearchedPreview={(preview) =>
-              openAddModal({
-                lat: preview.location.lat,
-                lng: preview.location.lng,
-                address: preview.address,
-                name: preview.name,
-              })
-            }
-            onAddAtSameLocation={openAddAtSameLocation}
-            onEditNode={openEditModal}
-            onDeleteNode={setDeleteTarget}
-            userRole={user.role}
-            branches={branches}
-            selectedBranchId={selectedBranchId}
-            onChangeBranchId={(nextBranchId) => {
-              setSelectedBranchId(nextBranchId);
-              setSelectedNodeId(null);
-              setSelectedCableId(null);
-            }}
-            typeFilter={typeFilter}
-            onChangeTypeFilter={setTypeFilter}
-            onChangeMapTypeId={setMapTypeId}
-            onToggleCables={() => setShowCables((prev) => !prev)}
-            onToggleLinks={() => setShowLinks((prev) => !prev)}
-            onFitMap={() => setFitNonce((n) => n + 1)}
-            hasDataForFit={filteredNodes.length > 0 || filteredCables.length > 0}
-            onReloadData={() => {
-              void loadData();
-            }}
-            loading={loading}
-            onLocateUser={() => handleLocateUser(false)}
-            locatingGps={locatingGps}
-            onTogglePickMode={() => {
-              setDrawCableMode(false);
-              setResumeEditAfterPick(null);
-              setPickMode((prev) => !prev);
-            }}
-            onStartDrawCable={startDrawNewCable}
-            onOpenAddModal={() => openAddModal()}
-            onPlaceChosen={(preview, viewport) => {
-              setSearchedPreview(preview);
-              setSelectedNodeId(null);
-              setSelectedCableId(null);
-              setFocusRequest({
-                center: preview.location,
-                zoom: 17,
-                viewport,
-                nonce: Date.now(),
-              });
-            }}
-            isFullscreen={isMapFullscreen}
-            onToggleFullscreen={() => {
-              void toggleMapFullscreen();
-            }}
-          />
-            );
+
+            return <FreeNetworkMapPanel {...sharedProps} />;
           })()}
 
           {/* Modal ditempatkan di dalam container fullscreen agar tetap tampil saat mode full screen */}
@@ -4029,18 +4047,5 @@ function NetworkMapContent({
 }
 
 export function NetworkMapView({ user }: NetworkMapViewProps) {
-  if (!MAPS_API_KEY) {
-    return <NetworkMapContent user={user} useFreeMap={true} />;
-  }
-
-  return (
-    <APIProvider
-      apiKey={MAPS_API_KEY}
-      libraries={['marker', 'places']}
-      language="id"
-      region="ID"
-    >
-      <NetworkMapContent user={user} useFreeMap={false} />
-    </APIProvider>
-  );
+  return <NetworkMapContent user={user} />;
 }

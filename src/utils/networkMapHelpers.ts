@@ -10,7 +10,115 @@ import type {
 } from '../types';
 
 export type MapLayerType = 'roadmap' | 'hybrid' | 'satellite';
+export type MapProviderType = 'google' | 'osm' | 'esri' | 'maptiler';
+export type FreeSatelliteSource = 'esri' | 'maptiler';
 export type SidebarTab = 'nodes' | 'cables';
+
+export interface MapViewPreset {
+  id: string;
+  provider: MapProviderType;
+  layer: MapLayerType;
+  label: string;
+  groupLabel: string;
+}
+
+export function getAvailableMapPresets(options: {
+  hasGoogleMapsKey: boolean;
+  hasMapTilerKey: boolean;
+}): MapViewPreset[] {
+  const presets: MapViewPreset[] = [];
+
+  if (options.hasGoogleMapsKey) {
+    presets.push(
+      {
+        id: 'google:roadmap',
+        provider: 'google',
+        layer: 'roadmap',
+        label: 'Google: Peta Jalan',
+        groupLabel: 'Google Maps',
+      },
+      {
+        id: 'google:hybrid',
+        provider: 'google',
+        layer: 'hybrid',
+        label: 'Google: Satelit + Label',
+        groupLabel: 'Google Maps',
+      },
+      {
+        id: 'google:satellite',
+        provider: 'google',
+        layer: 'satellite',
+        label: 'Google: Satelit',
+        groupLabel: 'Google Maps',
+      }
+    );
+  }
+
+  presets.push({
+    id: 'osm:roadmap',
+    provider: 'osm',
+    layer: 'roadmap',
+    label: 'OSM: Peta Jalan',
+    groupLabel: 'Gratis (OSM & Esri)',
+  });
+
+  if (options.hasMapTilerKey) {
+    presets.push(
+      {
+        id: 'maptiler:hybrid',
+        provider: 'maptiler',
+        layer: 'hybrid',
+        label: 'MapTiler: Satelit + Label',
+        groupLabel: 'MapTiler',
+      },
+      {
+        id: 'maptiler:satellite',
+        provider: 'maptiler',
+        layer: 'satellite',
+        label: 'MapTiler: Satelit',
+        groupLabel: 'MapTiler',
+      }
+    );
+  }
+
+  presets.push(
+    {
+      id: 'esri:hybrid',
+      provider: 'esri',
+      layer: 'hybrid',
+      label: 'Esri: Satelit + Label',
+      groupLabel: 'Gratis (OSM & Esri)',
+    },
+    {
+      id: 'esri:satellite',
+      provider: 'esri',
+      layer: 'satellite',
+      label: 'Esri: Satelit',
+      groupLabel: 'Gratis (OSM & Esri)',
+    }
+  );
+
+  return presets;
+}
+
+export function groupMapPresets(
+  presets: MapViewPreset[]
+): Array<{ groupLabel: string; items: MapViewPreset[] }> {
+  const order: string[] = [];
+  const map: Record<string, MapViewPreset[]> = {};
+  for (const preset of presets) {
+    if (!map[preset.groupLabel]) {
+      map[preset.groupLabel] = [];
+      order.push(preset.groupLabel);
+    }
+    map[preset.groupLabel].push(preset);
+  }
+  return order.map((groupLabel) => ({ groupLabel, items: map[groupLabel] }));
+}
+
+export function getDefaultMapPresetId(options: { hasGoogleMapsKey: boolean }): string {
+  return options.hasGoogleMapsKey ? 'google:roadmap' : 'osm:roadmap';
+}
 
 export interface LatLngLiteral {
   lat: number;
@@ -65,6 +173,11 @@ export interface MapCanvasPanelProps {
   selectedCableId: number | null;
   onSelectCable: (id: number | null) => void;
   mapTypeId: MapLayerType;
+  freeSatelliteSource?: FreeSatelliteSource;
+  mapPresets: MapViewPreset[];
+  mapPresetId: string;
+  onChangeMapPresetId: (presetId: string) => void;
+  isDefaultMapPreset: boolean;
   showLinks: boolean;
   showCables: boolean;
   pickMode: boolean;
@@ -95,7 +208,6 @@ export interface MapCanvasPanelProps {
   onChangeBranchId: (branchId: string) => void;
   typeFilter: 'all' | NetworkMapNodeType;
   onChangeTypeFilter: (filter: 'all' | NetworkMapNodeType) => void;
-  onChangeMapTypeId: (type: MapLayerType) => void;
   onToggleCables: () => void;
   onToggleLinks: () => void;
   onFitMap: () => void;
